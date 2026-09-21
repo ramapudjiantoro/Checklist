@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no" />
 <title>Checklist</title>
 <link rel="manifest" href="manifest.json" />
 <link rel="icon" href="favicon.ico" sizes="any" />
@@ -15,6 +15,7 @@
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Sitka Small', 'Sitka Text', Georgia, serif; }
 
+  html, body { touch-action: manipulation; }
   body { margin: 0; padding: 0; background: #0f0f0f; }
 
   /* ══════════════════════════════════════════════
@@ -1129,6 +1130,11 @@ function exportPNG(now) {
 document.getElementById('close-export').onclick = () => {
   document.getElementById('export-overlay').classList.remove('show');
 };
+
+// iOS Safari ignores user-scalable=no; block pinch-zoom gestures explicitly.
+['gesturestart', 'gesturechange', 'gestureend'].forEach(ev =>
+  document.addEventListener(ev, e => e.preventDefault())
+);
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 updateDate();
