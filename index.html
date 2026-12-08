@@ -551,12 +551,62 @@ function dateKey(d) {
 function todayStr() {
   return dateKey(new Date());
 }
+// dateKey ("YYYY-M-D", month 0-based) → Date at local midnight
+function keyToDate(key) {
+  const [y, m, d] = key.split('-').map(Number);
+  return new Date(y, m, d);
+}
+
+// ── One-off tasks ─────────────────────────────────────────────────────────────
+// Default tasks (no `added`) repeat every day.
+// Tasks added via "Add a task" are one-off: { added: dateKey, done: dateKey|null }.
+// A one-off task shows from the day it was added, carries over every day while
+// unchecked, and on the day it's checked it stays (checked) until that day ends.
+function isOneOff(t) { return !!t.added; }
+
+function normalizeTasks(list) {
+  return list.map(t => {
+    // Legacy extra tasks (id = 't' + Date.now()) → added on their creation day
+    if (!t.added && /^t\d{13}$/.test(t.id)) {
+      return { ...t, added: dateKey(new Date(+t.id.slice(1))), done: t.done || null };
+    }
+    return t;
+  });
+}
+
+function isVisibleOn(t, day) {
+  if (!isOneOff(t)) return true;
+  const d = startOfDay(day);
+  if (d < keyToDate(t.added)) return false;
+  if (t.done && d > keyToDate(t.done)) return false;
+  return true;
+}
+
+function visibleTasks(day) {
+  return tasks.filter(t => isVisibleOn(t, day));
+}
+
+// Keep one-off `done` in step with today's checked map (e.g. checked on another device).
+function reconcileDone() {
+  const today = todayStr();
+  let changed = false;
+  tasks.forEach(t => {
+    if (!isOneOff(t)) return;
+    const checked = !!state.checked[t.id];
+    if (checked && t.done !== today && !(t.done && keyToDate(t.done) < keyToDate(today))) {
+      t.done = today; changed = true;
+    } else if (!checked && t.done === today) {
+      t.done = null; changed = true;
+    }
+  });
+  if (changed) localStorage.setItem(TASKS_KEY, JSON.stringify(tasks));
+}
 
 // ── Local load helpers ────────────────────────────────────────────────────────
 function loadTasks() {
   try {
     const t = JSON.parse(localStorage.getItem(TASKS_KEY));
-    return Array.isArray(t) && t.length ? t : DEFAULT_TASKS.slice();
+    return Array.isArray(t) && t.length ? normalizeTasks(t) : DEFAULT_TASKS.slice();
   } catch { return DEFAULT_TASKS.slice(); }
 }
 
@@ -589,12 +639,25 @@ function saveGoals()  { localStorage.setItem(GOALS_KEY,   JSON.stringify(goals))
 // ── Supabase push (fire-and-forget) ──────────────────────────────────────────
 async function dbPushTasks() {
   try {
-    const rows     = tasks.map((t, i) => ({ id: t.id, label: t.label, position: i }));
+    const rows     = tasks.map((t, i) => ({
+      id: t.id, label: t.label, position: i,
+      added_date: t.added || null, done_date: t.done || null,
+    }));
     const localIds = tasks.map(t => t.id);
     const { data: remote } = await db.from('tasks').select('id');
     const toDelete = (remote || []).map(r => r.id).filter(id => !localIds.includes(id));
     if (toDelete.length) await db.from('tasks').delete().in('id', toDelete);
-    if (rows.length)     await db.from('tasks').upsert(rows, { onConflict: 'id' });
+    if (rows.length) {
+      const { error } = await db.from('tasks').upsert(rows, { onConflict: 'id' });
+      // Fallback if added_date/done_date columns don't exist yet in the DB
+      if (error) {
+        console.warn('dbPushTasks (retrying without date columns):', error.message);
+        await db.from('tasks').upsert(
+          rows.map(({ id, label, position }) => ({ id, label, position })),
+          { onConflict: 'id' }
+        );
+      }
+    }
   } catch (e) { console.warn('dbPushTasks:', e); }
 }
 
@@ -631,7 +694,15 @@ async function syncFromSupabase() {
 
     // Tasks: remote wins; push local defaults if Supabase is empty
     if (tasksRes.data?.length) {
-      tasks = tasksRes.data.map(t => ({ id: t.id, label: t.label }));
+      const local = Object.fromEntries(tasks.map(t => [t.id, t]));
+      tasks = normalizeTasks(tasksRes.data.map(t => {
+        const row = { id: t.id, label: t.label };
+        // Remote wins when the columns exist; otherwise keep what this device knows
+        const added = 'added_date' in t ? t.added_date : local[t.id]?.added;
+        const done  = 'done_date'  in t ? t.done_date  : local[t.id]?.done;
+        if (added) { row.added = added; row.done = done || null; }
+        return row;
+      }));
       localStorage.setItem(TASKS_KEY, JSON.stringify(tasks));
     } else {
       await dbPushTasks();
@@ -713,11 +784,12 @@ let flashId = null; // id of the task to flash on the next render (set by a chec
 
 // checkedMap: { [taskId]: boolean } for whichever day is being shown.
 // interactive: false while viewing a day other than today (view-only).
-function renderTaskList(checkedMap, interactive) {
+function renderTaskList(checkedMap, interactive, day = new Date()) {
   const list = document.getElementById('task-list');
   list.innerHTML = '';
 
   tasks.forEach((t, idx) => {
+    if (!isVisibleOn(t, day)) return;
     const checked = !!checkedMap[t.id];
 
     const div = document.createElement('div');
@@ -746,6 +818,10 @@ function renderTaskList(checkedMap, interactive) {
         if (e.target.closest('.task-actions')) return;
         state.checked[t.id] = !state.checked[t.id];
         saveState();
+        if (isOneOff(t)) {
+          t.done = state.checked[t.id] ? todayStr() : null;
+          saveTasks();
+        }
         flashId = t.id;
         render();
       });
@@ -767,15 +843,17 @@ function renderTaskList(checkedMap, interactive) {
     });
   }
 
-  const done = tasks.filter(t => !!checkedMap[t.id]).length;
-  const pct  = tasks.length ? Math.round(done / tasks.length * 100) : 0;
+  const shown = visibleTasks(day);
+  const done  = shown.filter(t => !!checkedMap[t.id]).length;
+  const pct   = shown.length ? Math.round(done / shown.length * 100) : 0;
   document.getElementById('progress-bar').style.width = pct + '%';
   document.getElementById('progress-text').innerHTML =
-    `<span>${done} / ${tasks.length} done</span><span>${pct}%</span>`;
+    `<span>${done} / ${shown.length} done</span><span>${pct}%</span>`;
 }
 
 function render() {
-  renderTaskList(state.checked, true);
+  reconcileDone();
+  renderTaskList(state.checked, true, new Date());
 }
 
 function escHtml(s) {
@@ -792,7 +870,7 @@ function addTask() {
   const inp = document.getElementById('new-task-input');
   const label = inp.value.trim();
   if (!label) return;
-  tasks.push({ id: 't' + Date.now(), label });
+  tasks.push({ id: 't' + Date.now(), label, added: todayStr(), done: null });
   saveTasks();
   inp.value = '';
   render();
@@ -1006,7 +1084,7 @@ async function loadDayView() {
   goalBig.value = g.big;
   goalS1.value  = g.s1;
   goalS2.value  = g.s2;
-  renderTaskList(checked, false);
+  renderTaskList(checked, false, viewDate);
 }
 
 document.getElementById('date-prev').onclick = () => navigateDay(-1);
@@ -1018,6 +1096,7 @@ document.getElementById('export-btn').onclick = exportSummary;
 
 function exportSummary() {
   const now = new Date();
+  const tasks = visibleTasks(now); // only what's on today's list
   const done = tasks.filter(t => !!state.checked[t.id]).length;
 
   // Build preview HTML
@@ -1055,6 +1134,7 @@ function exportSummary() {
 }
 
 function exportPNG(now) {
+  const tasks = visibleTasks(now);
   const canvas = document.createElement('canvas');
   const W = 540, ROW = 46, PAD = 28;
   const goalsH = 130;
